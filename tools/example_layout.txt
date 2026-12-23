@@ -1,0 +1,10 @@
+# silica_fs.py format の例 (host_test/fs_test.c がこのレイアウトを前提に試験する)
+system 8008
+area 1000-1FFF
+service 1008,100A 4      # 鍵付き (Without Encryption では読めない)
+service 1108,110A 2
+service 2009,200B 3      # ランダム: 読み書き / 読み出し専用 のオーバーラップ
+service 300D,300F 5      # サイクリック
+
+system FE00
+service 0009 2

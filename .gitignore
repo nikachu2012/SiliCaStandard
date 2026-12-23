@@ -1,0 +1,46 @@
+# ビルド生成物
+build/
+Debug/
+Release/
+*.elf
+*.hex
+*.map
+*.o
+*.d
+*.su
+*.cyclo
+
+# ホスト試験の実行ファイル
+host_test/card_sim
+host_test/aes_unit
+host_test/fs_test
+host_test/hist_test
+host_test/rx_test
+*.dSYM/
+
+# カードのイメージ・ダンプ・鍵 (実カードのデータや鍵をコミットしない)
+*.bin
+*.jsonl
+dump*.json
+cards/
+eeprom_backup_*
+flash_backup_*
+
+# Python
+__pycache__/
+*.pyc
+
+# STM32CubeIDE / Eclipse
+.settings/language.settings.xml
+*.launch
+
+# KiCad
+*.kicad_prl
+*-backups/
+fp-info-cache
+*.lck
+~*.kicad_*
+
+# OS / エディタ
+.DS_Store
+*.orig
