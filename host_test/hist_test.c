@@ -395,7 +395,7 @@ int main(int argc, char **argv)
           last()->cmd[6] == 0x80 && last()->cmd[7] == 0x03 && last()->cmd[8] == 0);
     hdr(0x06, 1); put1(1); put1(0x09); put1(0x00); put1(1); put1(0x80); put1(0x40);   /* ブロック番号外 */
     CHECK(go() == 12);
-    CHECK(last()->rs0 == 0xFF && last()->rs1 == SF2_BLOCK_NUMBER);
+    CHECK(last()->rs0 == 0x01 && last()->rs1 == SF2_BLOCK_NUMBER);
     hdr(0x06, 1); put1(1); put1(0x0B); put1(0x00); put1(1); put1(0x80); put1(0x03);   /* 2 回目は別のサービス */
     CHECK(go() == 29 && last()->cmd[3] == 0x0B);
 

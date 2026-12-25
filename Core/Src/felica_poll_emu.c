@@ -1456,8 +1456,8 @@ static void aes_cmac8(const uint8_t *key, const uint8_t *b0, const uint8_t *m, u
     memcpy(mac, x, 8);
 }
 
-/* 認証の状態 (RAM。電源が切れる / Reset Mode で Mode0 に戻る。DES では Polling でも戻る。
- * AES の相互認証中 (Mode1/2) は Polling に答えずモードもそのまま = サンプルカードと同じ) */
+/* 認証の状態 (RAM。電源が切れる / Reset Mode / システム切り替えで Mode0 に戻る。
+ * 相互認証中 (Mode1/2) は、そのシステム宛の Polling に答えずモードもそのまま) */
 #define AUTH_SERVICE_MAX   16
 static struct {
     uint8_t  mode;                       /* 0: 未認証  1: Authentication1 済み  2: 相互認証済み */
@@ -1640,7 +1640,7 @@ enum {                                                              /* 応答し
     NR_MAC,              /* 暗号化 Read / Write: MAC / トランザクション ID が合わない */
     NR_SEQ,              /* 暗号化 Read / Write: 番号が増えていない */
     NR_NOKEY,            /* 相互認証: 鍵の無いノード (鍵Ver FFFFh) を連鎖に入れた */
-    NR_MODE,             /* AES で認証中 (Mode1/2) は Polling / Read / Write Without Encryption に答えない */
+    NR_MODE,             /* 相互認証中 (Mode1/2) には答えないコマンド */
 };
 enum { NT_ENT = 1, NT_CLEAR = 2 };                                  /* 不揮発の記録の type */
 enum { NJ_MARK = 1, NJ_NEW, NJ_REW };                               /* 書いている記録の種類 */
@@ -2341,8 +2341,11 @@ static int find_system_index(uint8_t sc1, uint8_t sc2)
     return -1;
 }
 
+/* リストの i 番目 (0 から) のエラーを示す Status Flag 1 */
+#define SF1_POS(i)          ((uint8_t)(1u << ((i) % 8u)))
+
 /* サービスコードリスト (p[11..], m 個) を定義ブロックに引き当てる。sv[i] = NULL は保守アクセス。
- * 戻り値: 0 = 成功、それ以外は Status Flag 2 */
+ * 戻り値: 引き当てた個数 (m 未満なら、その順番のサービスが無い) */
 static unsigned resolve_services(const uint8_t *p, unsigned si, unsigned m, const uint8_t **sv)
 {
     for (unsigned i = 0; i < m; i++) {
@@ -2350,23 +2353,22 @@ static unsigned resolve_services(const uint8_t *p, unsigned si, unsigned m, cons
         sv[i] = 0;
         if (code == 0xFFFFu) continue;
         sv[i] = fs_find(si, code);
-        if (!sv[i] || IS_AREA(code)) return SF2_NO_SUCH_NODE;
+        if (!sv[i] || IS_AREA(code)) return i;
     }
-    return 0;
+    return m;
 }
 
 typedef struct { uint8_t order; uint16_t num; } bel_t;
 
-/* ブロックリスト (p[0..len), n 要素, サービス m 個) を読む。
- * 戻り値 = リストのバイト数 (0 = 不正, *sf2 に理由) */
-static unsigned parse_block_list(const uint8_t *p, unsigned len, unsigned n, unsigned m, bel_t *e, unsigned *sf2)
+/* ブロックリスト (p[0..len), n 要素) を読む。要素の中身は check_element で調べる。
+ * 戻り値 = リストのバイト数 (0 = 途中で切れている) */
+static unsigned parse_block_list(const uint8_t *p, unsigned len, unsigned n, bel_t *e)
 {
     unsigned q = 0;
-    *sf2 = SF2_BLOCK_LIST;
     for (unsigned i = 0; i < n; i++) {
         if (q + 2u > len) return 0;
         const unsigned h = p[q];
-        e[i].order = (uint8_t)(h & 0x0Fu);
+        e[i].order = (uint8_t)h;                                            /* アクセスモードも含む */
         e[i].num   = p[q + 1u];
         if (h & 0x80u) q += 2u;                                             /* 2 バイト要素 */
         else {                                                              /* 3 バイト要素 */
@@ -2374,10 +2376,17 @@ static unsigned parse_block_list(const uint8_t *p, unsigned len, unsigned n, uns
             e[i].num |= (uint16_t)(p[q + 2u] << 8);
             q += 3u;
         }
-        if (h & 0x70u) return 0;                                            /* アクセスモードは 0 のみ */
-        if (e[i].order >= m) { *sf2 = SF2_LIST_ORDER; return 0; }
     }
     return q;
+}
+
+/* ブロックリストの要素のアクセスモードとサービス順 (サービス m 個) を調べる。
+ * 戻り値: 0 = 正常、それ以外は Status Flag 2 */
+static unsigned check_element(const bel_t *e, unsigned m)
+{
+    if (e->order & 0x70u) return SF2_BLOCK_LIST;                            /* アクセスモードは 0 のみ */
+    if ((e->order & 0x0Fu) >= m) return SF2_LIST_ORDER;
+    return 0;
 }
 
 /* サービス sv のブロック num にあたるユーザーブロック番号 (num < ブロック数 であること) */
@@ -2427,14 +2436,30 @@ static int svc_readonly(unsigned attr)
     return (attr & 0x02u) != 0u;
 }
 
-/* 1 ブロック書く。*remount: 管理ブロックを書き換えたので構造を読み直す必要がある */
-static unsigned blk_write(const uint8_t *sv, unsigned num, int single, const uint8_t *src, int *remount, int auth)
+/* 1 ブロック書けるかを調べる。戻り値: 0 = 書ける、それ以外は Status Flag 2 */
+static unsigned blk_check_write(const uint8_t *sv, unsigned num, int single, int auth)
 {
     if (sv) {
         const unsigned attr = sv[0] & 0x3Fu, cnt = LE16(sv + 4);
         if (!auth && !(attr & 0x01u)) return SF2_ACCESS;
         if (svc_readonly(attr)) return SF2_ACCESS;
         if (IS_CYCLIC(attr) ? num != 0u : num >= cnt) return SF2_BLOCK_NUMBER;
+        return 0;
+    }
+    if (num & 0x8000u) return ((num & 0x7FFFu) > FS_B_INFO) ? SF2_BLOCK_NUMBER : 0u;
+    if (num == HIST_BLK) return 0;
+    if (num < 0x80u && num < fs_nuser) return 0;
+    if (single && num >= 0x83u && num <= 0x85u) return 0;
+    return SF2_BLOCK_NUMBER;
+}
+
+/* 1 ブロック書く。*remount: 管理ブロックを書き換えたので構造を読み直す必要がある */
+static unsigned blk_write(const uint8_t *sv, unsigned num, int single, const uint8_t *src, int *remount, int auth)
+{
+    const unsigned sf2 = blk_check_write(sv, num, single, auth);
+    if (sf2) return sf2;
+    if (sv) {
+        const unsigned attr = sv[0] & 0x3Fu, cnt = LE16(sv + 4);
         const unsigned first = LE16(sv + 2);
         if (!IS_CYCLIC(attr)) { ud_write(first + num, src); return 0; }
 
@@ -2452,7 +2477,6 @@ static unsigned blk_write(const uint8_t *sv, unsigned num, int single, const uin
     }
     if (num & 0x8000u) {
         const unsigned b = num & 0x7FFFu;
-        if (b > FS_B_INFO) return SF2_BLOCK_NUMBER;
         fs_write(b, src);
         if (b == FS_B_MFG) memcpy(idm, src, 8);
         *remount = 1;
@@ -2473,7 +2497,6 @@ static unsigned blk_write(const uint8_t *sv, unsigned num, int single, const uin
         fs_format(fs_blk(FS_B_MFG), sys, svc, USER_BLOCKS);
         *remount = 1;
     }
-    else return SF2_BLOCK_NUMBER;
     return 0;
 }
 
@@ -2487,14 +2510,15 @@ static int cmd_read(const uint8_t *p, unsigned si, uint8_t *d)
 
     const uint8_t *sv[SERVICE_LIST_MAX];
     bel_t    e[BLOCK_MAX];
-    unsigned sf2 = resolve_services(p, si, m, sv);
-    if (sf2) return status_res(d, 0xFF, (uint8_t)sf2);
     if (n < 1u || n > BLOCK_MAX) return status_res(d, 0xFF, SF2_BLOCK_COUNT);
-    if (parse_block_list(&p[12u + 2u * m], len - (12u + 2u * m), n, m, e, &sf2) == 0) return status_res(d, 0xFF, (uint8_t)sf2);
+    if (parse_block_list(&p[12u + 2u * m], len - (12u + 2u * m), n, e) == 0) return nr(NR_FORMAT);
+    const unsigned ns = resolve_services(p, si, m, sv);
+    if (ns < m) return status_res(d, SF1_POS(ns), SF2_NO_SUCH_NODE);
 
     for (unsigned i = 0; i < n; i++) {
-        sf2 = blk_read(si, sv[e[i].order], e[i].num, n == 1u, &d[13u + 16u * i], 0);
-        if (sf2) return status_res(d, 0xFF, (uint8_t)sf2);
+        unsigned sf2 = check_element(&e[i], m);
+        if (!sf2) sf2 = blk_read(si, sv[e[i].order & 0x0Fu], e[i].num, n == 1u, &d[13u + 16u * i], 0);
+        if (sf2) return status_res(d, SF1_POS(i), (uint8_t)sf2);
     }
     d[10] = 0x00; d[11] = 0x00;
     d[12] = (uint8_t)n;
@@ -2511,17 +2535,23 @@ static int cmd_write(const uint8_t *p, unsigned si, uint8_t *d)
 
     const uint8_t *sv[SERVICE_LIST_MAX];
     bel_t    e[BLOCK_MAX];
-    unsigned sf2 = resolve_services(p, si, m, sv);
-    if (sf2) return status_res(d, 0xFF, (uint8_t)sf2);
     if (n < 1u || n > BLOCK_MAX) return status_res(d, 0xFF, SF2_BLOCK_COUNT);
-    const unsigned bl = parse_block_list(&p[12u + 2u * m], len - (12u + 2u * m), n, m, e, &sf2);
-    if (bl == 0) return status_res(d, 0xFF, (uint8_t)sf2);
+    const unsigned bl = parse_block_list(&p[12u + 2u * m], len - (12u + 2u * m), n, e);
+    if (bl == 0) return nr(NR_FORMAT);
     if (len != 12u + 2u * m + bl + 16u * n) return nr(NR_FORMAT);
+    const unsigned ns = resolve_services(p, si, m, sv);
+    if (ns < m) return status_res(d, SF1_POS(ns), SF2_NO_SUCH_NODE);
+
+    /* 1 つでもエラーがあれば何も書かないように、書く前に全部の要素を調べる */
+    for (unsigned i = 0; i < n; i++) {
+        unsigned sf2 = check_element(&e[i], m);
+        if (!sf2) sf2 = blk_check_write(sv[e[i].order & 0x0Fu], e[i].num, n == 1u, 0);
+        if (sf2) return status_res(d, SF1_POS(i), (uint8_t)sf2);
+    }
 
     int remount = 0;
-    sf2 = 0;
-    for (unsigned i = 0; i < n && !sf2; i++)
-        sf2 = blk_write(sv[e[i].order], e[i].num, n == 1u, &p[12u + 2u * m + bl + 16u * i], &remount, 0);
+    for (unsigned i = 0; i < n; i++)
+        (void)blk_write(sv[e[i].order & 0x0Fu], e[i].num, n == 1u, &p[12u + 2u * m + bl + 16u * i], &remount, 0);
     if (remount) {
         /* 構造を読み直し、Polling 応答を作り直す (txraw を使うので、応答ヘッダを退避する) */
         uint8_t hdr[10];
@@ -2531,7 +2561,7 @@ static int cmd_write(const uint8_t *p, unsigned si, uint8_t *d)
         prebuild_responses();
         memcpy(d, hdr, 10);
     }
-    return sf2 ? status_res(d, 0xFF, (uint8_t)sf2) : status_res(d, 0x00, 0x00);
+    return status_res(d, 0x00, 0x00);
 }
 
 /* Authentication1。p[10] = エリア数, エリアコード…, サービス数, サービスコード…, C1A[8]。
@@ -2621,13 +2651,15 @@ static int secure_finish(uint8_t *d, unsigned code, unsigned n)
     return (int)(2u + n + 8u);
 }
 
-/* Authentication2。応答 = 番号 0000, トランザクション ID, IDi, PMi (発行 ID ブロック) */
+/* Authentication2。応答 = 番号 0000, トランザクション ID, IDi, PMi (発行 ID ブロック)。
+ * Mode2 で再送されたときは、暗号化 Read / Write の前なら同じように答える */
 static int cmd_auth2(const uint8_t *p, unsigned si, uint8_t *d)
 {
     if (au.aes) return nr(NR_NOAUTH1);                       /* AES の相互認証の途中 / 後: 何も変えない */
-    const unsigned why = (p[0] != 18u) ? NR_FORMAT : (au.mode != 1u || si != au.si) ? NR_NOAUTH1
+    const unsigned why = (p[0] != 18u) ? NR_FORMAT : (au.mode == 0u || si != au.si) ? NR_NOAUTH1
                        : (memcmp(&p[10], au.c2b, 8) != 0) ? NR_C2B : 0u;
     if (why) { au.mode = 0; return nr(why); }
+    if (au.mode == 2u && au.tn != 0u) return nr(NR_NOAUTH1);
     au.mode = 2;
     d[2] = d[3] = 0;
     memcpy(&d[4], au.tid, 6);
@@ -2641,7 +2673,7 @@ static int cmd_secure(const uint8_t *p, uint8_t *d)
     const unsigned len = p[0], cmd = p[1], cl = len - 2u;
     uint8_t  *b = rxplain, mac[8];
     bel_t    e[BLOCK_MAX];
-    unsigned sf2 = 0, n = 0, bl = 0;
+    unsigned sf1 = 0, sf2 = 0, n = 0, bl = 0;
 
     if (au.mode != 2u || au.aes) return nr(NR_NOAUTH);      /* AES の相互認証では使えない (サンプルカードも無応答) */
     if (len < 26u || (cl & 7u)) return nr(NR_FORMAT);
@@ -2661,26 +2693,30 @@ static int cmd_secure(const uint8_t *p, uint8_t *d)
     const unsigned ql = cl - 16u;
     uint8_t *o = &d[10];                         /* 応答の中身 */
     n = q[0];
-    if (n < 1u || n > BLOCK_MAX) sf2 = SF2_BLOCK_COUNT;
-    else if ((bl = parse_block_list(q + 1, ql - 1u, n, au.nsvc, e, &sf2)) != 0) sf2 = 0;
+    if (n < 1u || n > BLOCK_MAX) { sf1 = 0xFF; sf2 = SF2_BLOCK_COUNT; }
+    else if ((bl = parse_block_list(q + 1, ql - 1u, n, e)) == 0) { sf1 = 0xFF; sf2 = SF2_BLOCK_LIST; }
+    else if (cmd == 0x16 && 1u + bl + 16u * n > ql) { sf1 = 0xFF; sf2 = SF2_BLOCK_LIST; }
 
-    /* エリア / システムの順番 (au.sv = NULL) を指していないか先に見る。NULL のまま blk_read /
-     * blk_write に渡すと保守アクセス (EEPROM そのもの) になってしまう */
-    for (unsigned i = 0; i < n && !sf2; i++)
-        if (!au.sv[e[i].order]) sf2 = SF2_SERVICE_TYPE;
+    for (unsigned i = 0; i < n && !sf2; i++) {
+        const uint8_t *sv = au.sv[e[i].order & 0x0Fu];
+        sf2 = check_element(&e[i], au.nsvc);
+        /* エリア / システムの順番 (au.sv = NULL) を指していないか先に見る。NULL のまま blk_read /
+         * blk_write に渡すと保守アクセス (EEPROM そのもの) になってしまう */
+        if (!sf2 && !sv) sf2 = SF2_SERVICE_TYPE;
+        if (!sf2 && cmd == 0x14) sf2 = blk_read(au.si, sv, e[i].num, 0, &o[3u + 16u * i], 1);
+        if (!sf2 && cmd == 0x16) sf2 = blk_check_write(sv, e[i].num, 0, 1);
+        if (sf2) sf1 = SF1_POS(i);
+    }
 
     unsigned ol = 2;
     if (!sf2 && cmd == 0x14) {
-        for (unsigned i = 0; i < n && !sf2; i++)
-            sf2 = blk_read(au.si, au.sv[e[i].order], e[i].num, 0, &o[3u + 16u * i], 1);
-        if (!sf2) { o[2] = (uint8_t)n; ol = 3u + 16u * n; }
+        o[2] = (uint8_t)n; ol = 3u + 16u * n;
     } else if (!sf2) {
         int remount = 0;
-        if (1u + bl + 16u * n > ql) sf2 = SF2_BLOCK_LIST;
-        for (unsigned i = 0; i < n && !sf2; i++)
-            sf2 = blk_write(au.sv[e[i].order], e[i].num, 0, &q[1u + bl + 16u * i], &remount, 1);
+        for (unsigned i = 0; i < n; i++)
+            (void)blk_write(au.sv[e[i].order & 0x0Fu], e[i].num, 0, &q[1u + bl + 16u * i], &remount, 1);
     }
-    o[0] = sf2 ? 0xFF : 0x00; o[1] = (uint8_t)sf2;
+    o[0] = (uint8_t)sf1; o[1] = (uint8_t)sf2;
     hist.cur.rs0 = o[0]; hist.cur.rs1 = o[1]; hist_sec = 1;
 
     d[2] = (uint8_t)au.tn; d[3] = (uint8_t)(au.tn >> 8);
@@ -2913,7 +2949,7 @@ static int cmd_rsv2(const uint8_t *p, unsigned si, uint8_t *d)
 }
 
 /* Read / Write Without Encryption のサービスが全部 FFFFh (SiliCa の保守アクセス。履歴の読み出し
- * tools/silica_hist.py など)。AES で認証中でもこれには答える */
+ * tools/silica_hist.py など)。認証中でもこれには答える */
 static int maint_only(const uint8_t *p)
 {
     const unsigned m = p[10];
@@ -2942,19 +2978,19 @@ static int app_process(const uint8_t *p, const uint8_t **enc)
     int rl;
 
     if (cmd == 0x00) {                           /* Polling (IDm 照合なし) */
-        if (len != 6u || p[4] > 0x02) return nr(NR_FORMAT);
+        if (len != 6u) return nr(NR_FORMAT);
+        const unsigned rc = (p[4] > 0x02u) ? 0u : p[4];      /* 予約の Request Code は要求なしと同じ */
         int si = find_system_index(p[2], p[3]);
         if (p[2] == 0xFF && p[3] == 0xFF) si = 0;    /* ワイルドカードには必ず答える */
         if (si < 0) return nr(NR_SYSTEM);
         hist.cur.sys = (uint8_t)si;
-        /* 実カードは Mode0 以外では Polling に答えない (モードもそのまま)。AES の相互認証では
-         * サンプルカードと同じにする (磁界を切らずに Polling しても Mode1/2 のまま無応答。
-         * Reset Mode で Mode0 に戻る)。DES では従来どおり Mode0 に戻して答える */
-        if (au.aes && au.mode) return nr(NR_MODE);
+        /* 相互認証中は、そのシステム宛の Polling に答えない (モードもそのまま。Reset Mode で
+         * Mode0 に戻る)。別のシステム宛ならシステム切り替えになり、Mode0 に戻して答える */
+        if (au.mode && (unsigned)si == au.si) return nr(NR_MODE);
         au.mode = 0;
         /* TSN (p[5]) は見ない。1 枚しか居ないのでスロット 0 固定。 */
-        *enc = txpoll[si][p[4]];
-        return txpoll_len[si][p[4]];
+        *enc = txpoll[si][rc];
+        return txpoll_len[si][rc];
     }
 
     *enc = txdyn;
@@ -2980,6 +3016,7 @@ static int app_process(const uint8_t *p, const uint8_t **enc)
     const unsigned si = ((unsigned)(p[2] >> 4) - (idm[0] >> 4)) & 0x0Fu;
     hist.cur.sys = (uint8_t)si;
     if (si != 0u && si >= fs_nsys) return nr(NR_SYSTEM);
+    if (si != au.si) au.mode = 0;                /* システム切り替え: 相互認証を解除する */
 
     d[1] = (uint8_t)(cmd + 1u);
     memcpy(&d[2], &p[2], 8);
@@ -2990,11 +3027,11 @@ static int app_process(const uint8_t *p, const uint8_t **enc)
         const unsigned n = p[10];
         if (n < 1u || n > 32u || len < 11u + 2u * n) return nr(NR_FORMAT);
         d[10] = (uint8_t)n;
-        for (unsigned i = 0; i < n; i++) {       /* 鍵バージョン: AES のものがあればそれ、無ければ DES。無いノードは FFFF */
+        for (unsigned i = 0; i < n; i++) {       /* 鍵バージョン: DES のものがあればそれ、無ければ AES。無いノードは FFFF */
             unsigned akv, dkv;
             node_kvs(si, LE16(&p[11u + 2u * i]), &akv, &dkv);
-            if (akv == 0xFFFFu) akv = dkv;
-            d[11u + 2u * i] = (uint8_t)akv; d[12u + 2u * i] = (uint8_t)(akv >> 8);
+            if (dkv == 0xFFFFu) dkv = akv;
+            d[11u + 2u * i] = (uint8_t)dkv; d[12u + 2u * i] = (uint8_t)(dkv >> 8);
         }
         rl = 11 + 2 * (int)n;
         break;
@@ -3008,12 +3045,14 @@ static int app_process(const uint8_t *p, const uint8_t **enc)
         rl = 11;
         break;
     case 0x10:                                   /* Authentication1 */
+        if (au.mode && au.aes) return nr(NR_MODE);
         rl = cmd_auth1(p, si, d);
         break;
     case 0x12:                                   /* Authentication2 (応答は全体が暗号文) */
         rl = cmd_auth2(p, si, d);
         break;
     case 0x40:                                   /* Authentication1 v2 (AES) */
+        if (au.mode && !au.aes) return nr(NR_MODE);
         rl = cmd_auth1_aes(p, si, d);
         break;
     case 0x42:                                   /* Authentication2 v2 (応答は IDm 無しの暗号文) */
@@ -3025,12 +3064,12 @@ static int app_process(const uint8_t *p, const uint8_t **enc)
         rl = status_res(d, 0x00, 0x00);
         break;
     case 0x06:                                   /* Read Without Encryption */
-        if (au.aes && au.mode && !maint_only(p)) return nr(NR_MODE);   /* サンプルカードは Mode1/2 で無応答 */
+        if (au.mode && !maint_only(p)) return nr(NR_MODE);
         rl = cmd_read(p, si, d);
         if (rl == 12) save_error(p);
         break;
     case 0x08:                                   /* Write Without Encryption */
-        if (au.aes && au.mode && !maint_only(p)) return nr(NR_MODE);
+        if (au.mode && !maint_only(p)) return nr(NR_MODE);
         rl = cmd_write(p, si, d);
         break;
     case 0x0A: {                                 /* Search Service Code */

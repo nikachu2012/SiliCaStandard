@@ -133,7 +133,7 @@ mode = lambda: card.xfer(bytes([0x04]) + idm)[9]
 plain_read = lambda svc, blk: card.xfer(bytes([0x06]) + idm + bytes([1, svc & 255, svc >> 8, 1, 0x80, blk]))
 
 check(mode() == 0, "Mode0")
-check(plain_read(0x1008, 0)[9:11] == b"\xff\xa5", "鍵付きサービスは Without Encryption では読めない")
+check(plain_read(0x1008, 0)[9:11] == b"\x01\xa5", "鍵付きサービスは Without Encryption では読めない")
 check(rd.auth([0x0000, 0x1000], [0x1008, 0x110A], wrong_key=True) == "card not authentic", "違う鍵では C1B が合わない")
 check(rd.auth([0x0000, 0x1000], [0x1008], bad_2b=True) == "no response to Authentication2", "C2B が違えば無応答")
 check(mode() == 0, "失敗後は Mode0")
@@ -147,9 +147,9 @@ check(b and b[0] == bytes(range(16)) and b[1] == bytes(range(16, 32)), "暗号�
 new = [os.urandom(16), os.urandom(16)]
 check(rd.write([(0, 2), (0, 3)], new) == (0, 0), "暗号化 Write (2 ブロック)")
 check(rd.read([(0, 2), (0, 3)]) == new, "書いたものが読める")
-check(rd.write([(1, 0)], [new[0]]) == (0xFF, 0xA5), "読み出し専用サービスへの Write")
-check(rd.read([(0, 4)]) == (0xFF, 0xA8), "範囲外のブロック")
-check(rd.read([(4, 0)]) == (0xFF, 0xA3), "認証していないサービス順")
+check(rd.write([(1, 0)], [new[0]]) == (0x01, 0xA5), "読み出し専用サービスへの Write")
+check(rd.read([(0, 4)]) == (0x01, 0xA8), "範囲外のブロック")
+check(rd.read([(4, 0)]) == (0x01, 0xA3), "認証していないサービス順")
 for k in range(4):                                        # サイクリック: 最新がブロック 0
     v = bytes([k]) * 16
     check(rd.write([(2, 0)], [v]) == (0, 0) and rd.read([(2, 0)]) == [v], "サイクリック Write %d" % k)
@@ -174,15 +174,97 @@ check(rd.auth([0x0000, 0x1000], [0x1000]) is None, "サービス一覧がエリ�
 check(rd.auth([0x0000, 0x1000], [0x1000, 0x1008, 0x200B]) is None, "サービス一覧にエリア + 鍵付き + 鍵なし")
 b = rd.read([(1, 0), (2, 1)])
 check(b and b[0] == bytes(range(16)), "エリアの後ろのサービスは暗号化 Read できる")
-check(rd.read([(0, 0)]) == (0xFF, 0xA4), "エリアの順番を指す暗号化 Read は A4h")
-check(rd.write([(0, 0)], [b"\x5a" * 16]) == (0xFF, 0xA4), "エリアの順番を指す暗号化 Write は A4h")
+check(rd.read([(0, 0)]) == (0x01, 0xA4), "エリアの順番を指す暗号化 Read は A4h")
+check(rd.write([(0, 0)], [b"\x5a" * 16]) == (0x01, 0xA4), "エリアの順番を指す暗号化 Write は A4h")
 check(rd.read([(1, 0)]) == [bytes(range(16))], "A4h の Write で何も書き換わっていない")
 check(rd.auth([0x0000, 0x1000], [0xFFFF, 0x1008]) is None, "サービス一覧にシステム (FFFFh)")
-check(rd.read([(0, 0)]) == (0xFF, 0xA4), "システムの順番を指す暗号化 Read は A4h")
+check(rd.read([(0, 0)]) == (0x01, 0xA4), "システムの順番を指す暗号化 Read は A4h")
 check(rd.auth([0x0000, 0x1000], [0x200B, 0x1000]) == "no response to Authentication1", "鍵なしの後ろにエリアなら無応答")
 check(rd.auth([0x0000, 0x1000], [0x1040]) == "no response to Authentication1", "無いエリア")
-card.polling(0x8008)
-check(mode() == 0, "Polling で Mode0")
+
+# ---- モード遷移とシステム切り替え ----
+idm2 = bytes([idm[0] + 0x10]) + idm[1:]                   # システム 1 (8009)
+mode2 = lambda: card.xfer(b"\x04" + idm2)[9]
+reset = lambda: card.xfer(b"\x3e" + idm + b"\0\0")
+codes = lambda values: bytes([len(values)]) + b"".join(v.to_bytes(2, "little") for v in values)
+element = lambda block, order=0, access=0: bytes([0x80 | access << 4 | order, block])
+status = lambda r: r and tuple(r[9:11])
+
+def polling(system_code, request_code=0):
+    return card.xfer(b"\x00" + system_code.to_bytes(2, "big") + bytes([request_code, 0]))
+def auth1_des(target=idm, services=(0xFFFF,)):
+    return card.xfer(b"\x10" + target + codes([0x0000]) + codes(services) + bytes(8))
+def auth1_aes():
+    return card.xfer(b"\x40" + idm + b"\0" + codes([0xFFFF]) + bytes(16))
+def read_plain(services, elements, count=None):
+    count = len(elements) if count is None else count
+    return card.xfer(b"\x06" + idm + codes(services) + bytes([count]) + b"".join(elements))
+def write_plain(services, elements, data):
+    return card.xfer(b"\x08" + idm + codes(services) + bytes([len(elements)]) + b"".join(elements) + data)
+
+def enter(state):
+    reset()
+    if state == "DES Mode1": ok = auth1_des() is not None
+    if state == "DES Mode2": ok = rd.auth([0x0000, 0x1000], [0x1008]) is None
+    if state == "AES Mode1": ok = auth1_aes() is not None
+    check(ok, state)
+
+for state, want in (("DES Mode1", 1), ("DES Mode2", 2), ("AES Mode1", 1)):
+    for name, command in (
+            ("Polling", lambda: polling(0x8008)),
+            ("Polling (FFFFh)", lambda: polling(0xFFFF)),
+            ("Read Without Encryption", lambda: read_plain([0x200B], [element(0)])),
+            ("Write Without Encryption", lambda: write_plain([0x2009], [element(0)], bytes(16))),
+            ("別の方式の Authentication1", auth1_des if state == "AES Mode1" else auth1_aes)):
+        enter(state)
+        check(command() is None and mode() == want, "%s: %s は無応答でモード維持" % (state, name))
+    enter(state)
+    r = polling(0x8009)
+    check(r and r[1:9] == idm2 and mode() == 0, "%s: 別のシステム宛の Polling で Mode0" % state)
+    enter(state)
+    check(mode2() == 0 and mode() == 0, "%s: 別のシステムの IDm で Mode0" % state)
+    enter(state)
+    check(auth1_des(idm2, [0x3008]) is None and mode() == 0, "%s: 別のシステム宛なら無応答でも Mode0" % state)
+    enter(state)
+    check(auth1_des(idm2) is not None and mode2() == 1, "%s: 別のシステムの Authentication1" % state)
+
+enter("DES Mode2")
+polling(0x8008)
+check(rd.read([(0, 0)]) == [bytes(range(16))], "Polling に答えなかったあとも相互認証は続く")
+mode2()
+check(rd.read([(0, 0)]) is None, "システム切り替えのあとは暗号化 Read に答えない")
+
+enter("DES Mode2")
+L = xor(E(A1, E(A0, SYS)), idm)
+auth2 = b"\x12" + idm + E3(E(L, E(KEY[0x1008], xor(L, idm))), L, rd.r2)
+check(card.xfer(auth2) is not None and mode() == 2, "Authentication2 の再送に答える")
+check(rd.read([(0, 0)]) == [bytes(range(16))], "再送のあとも暗号化 Read は通る")
+check(card.xfer(auth2) is None and mode() == 2, "暗号化 Read のあとの再送は無応答でモード維持")
+reset()
+
+# ---- エラー応答 ----
+for name, r, want in (
+        ("2 番目の順番号", read_plain([0x200B], [element(0), element(0, 1)]), (0x02, 0xA3)),
+        ("3 番目のアクセスモード", read_plain([0x200B], [element(0), element(0), element(0, 0, 1)]), (0x04, 0xA7)),
+        ("9 番目のブロック番号", read_plain([0x200B], [element(0)] * 8 + [element(3)]), (0x01, 0xA8)),
+        ("2 番目の無いサービス", read_plain([0x200B, 0x3009], [element(0)]), (0x02, 0xA6)),
+        ("読み出し専用への Write", write_plain([0x200B], [element(0)], bytes(16)), (0x01, 0xA5))):
+    check(status(r) == want, "Status Flag: %s" % name)
+check(read_plain([0x200B], [element(0)], 2) is None, "ブロックリストが途中で切れていれば無応答")
+
+old = [plain_read(0x200B, i) for i in range(3)]
+check(status(write_plain([0x2009], [element(0), element(3)], b"\x5a" * 32)) == (0x02, 0xA8), "2 番目が範囲外の Write")
+check([plain_read(0x200B, i) for i in range(3)] == old, "エラーの Write では何も書き換わらない")
+check(rd.auth([0x0000, 0x1000], [0x1008, 0x1108]) is None, "相互認証")
+old = rd.read([(0, 0), (1, 0)])
+check(rd.write([(0, 0), (1, 0), (0, 4)], [b"\x5a" * 16] * 3) == (0x04, 0xA8), "3 番目が範囲外の暗号化 Write")
+check(rd.read([(0, 0), (1, 0)]) == old, "エラーの暗号化 Write では何も書き換わらない")
+reset()
+
+# ---- Polling の Request Code と Request Service ----
+for request_code in (0x03, 0xFF):
+    check(polling(0x8008, request_code) == polling(0x8008), "予約の Request Code %02Xh" % request_code)
+check(card.xfer(b"\x02" + idm + codes([0xFFFF]))[10:12] == b"\x01\x00", "DES と AES の鍵があれば DES の鍵バージョン")
 # 書き換えたブロックを元に戻す
 if rd.auth([0x0000, 0x1000], [0x1008]) is None:
     rd.write([(0, 2), (0, 3)], [bytes(16), bytes(16)])
